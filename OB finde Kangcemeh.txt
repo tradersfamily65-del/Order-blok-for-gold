@@ -318,4 +318,4 @@ update_boxes(bear_obs)
 var table myTable = table.new(position.top_center, 1, 1, border_width=1, frame_color=color.black, bgcolor=color.white)
 
 // Add Telegram Message to Dashboard
-table.cell(myTable, 0, 0, "Join Telegram @kangcemehfx", bgcolor=color.blue, text_color=color.white, text_size=size.normal)
+table.cell(myTable, 0, 0, "orderbank with nzmlfhmy", bgcolor=color.blue, text_color=color.white, text_size=size.normal)
