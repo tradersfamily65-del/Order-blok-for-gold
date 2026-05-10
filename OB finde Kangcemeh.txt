@@ -1,0 +1,321 @@
+//@version=6
+// @description This Order Block Finder is built specifically for XAUUSD / Gold. It identifies institutional supply and demand zones optimized for M30, H1, and H4 timeframes.
+// VERSION 2.1 - SESSION LABELS & AGE TRACKING ADDED
+// 
+// ANTI-REPAINTING FEATURES:
+// - Only processes order blocks on confirmed/closed bars (barstate.isconfirmed)
+// - Uses historical bar references with explicit offsets
+// - Mitigation checks only on confirmed bars
+// - Pivot points are inherently confirmed by ta.pivothigh/pivotlow with lookback
+//
+// NEW FEATURES:
+// - Session detection (London, NY, Asian)
+// - Order block age tracking (in bars/candles)
+// - Customizable info labels inside order blocks
+//
+indicator("ProjectKangcemehFx Gold Order Block Finder", shorttitle="Gold OB Finder", overlay=true, max_boxes_count=50, max_labels_count=50)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// INPUT PARAMETERS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+swing_length = input.int(7, "Swing Detection Length", minval=3, maxval=20, tooltip="Number of candles to left and right for swing detection. Optimized for Gold volatility.")
+lookback = input.int(20, "Order Block Lookback", minval=5, maxval=50, tooltip="How many candles to look back to find the OB candle after a swing is detected.")
+displacement_mult = input.float(1.3, "Displacement Multiplier", minval=0.5, maxval=5.0, step=0.1, tooltip="Minimum price movement required to validate the OB. Higher values = stronger zones.")
+max_obs = input.int(5, "Max Order Blocks", minval=1, maxval=10, tooltip="Maximum number of active order blocks to display per type.")
+
+show_bullish = input.bool(true, "Show Bullish OBs", inline="bull")
+bull_color = input.color(color.new(color.green, 85), "", inline="bull")
+bull_border = input.color(color.new(color.green, 30), "Border", inline="bull")
+
+show_bearish = input.bool(true, "Show Bearish OBs", inline="bear")
+bear_color = input.color(color.new(color.red, 85), "", inline="bear")
+bear_border = input.color(color.new(color.red, 30), "Border", inline="bear")
+
+show_labels = input.bool(true, "Show Labels")
+
+// NEW: Session & Age Info Settings
+show_info = input.bool(false, "Show Session & Age Info", tooltip="Display session name and order block age inside the OB zone")
+info_text_size = input.string("Normal", "Info Text Size", options=["Tiny", "Small", "Normal", "Large", "Huge"], tooltip="Size of the info text displayed inside order blocks")
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// SESSION DETECTION
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// Session time ranges (in UTC/GMT)
+// Asian Session: 00:00 - 09:00 UTC
+// London Session: 08:00 - 17:00 UTC
+// NY Session: 13:00 - 22:00 UTC
+
+get_session(bar_time) =>
+    hour_utc = hour(bar_time, "GMT")
+    minute_utc = minute(bar_time, "GMT")
+    time_in_minutes = hour_utc * 60 + minute_utc
+    
+    session_name = "Other"
+    
+    // London Session: 08:00 - 17:00 UTC (480 - 1020 minutes)
+    if time_in_minutes >= 480 and time_in_minutes < 1020
+        session_name := "London"
+    // NY Session: 13:00 - 22:00 UTC (780 - 1320 minutes)
+    else if time_in_minutes >= 780 and time_in_minutes < 1320
+        session_name := "NY"
+    // Asian Session: 00:00 - 09:00 UTC (0 - 540 minutes)
+    else if time_in_minutes >= 0 and time_in_minutes < 540
+        session_name := "Asian"
+    
+    session_name
+
+// Convert text size input to Pine Script size constant
+get_text_size() =>
+    switch info_text_size
+        "Tiny" => size.tiny
+        "Small" => size.small
+        "Normal" => size.normal
+        "Large" => size.large
+        "Huge" => size.huge
+        => size.normal
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// TYPE DEFINITION
+// ═══════════════════════════════════════════════════════════════════════════════
+
+type OB
+    box b
+    label l
+    label info_label  // NEW: Info label for session and age
+    float top
+    float bot
+    int bar_idx
+    bool bullish
+    string session    // NEW: Session when OB was created
+    int creation_time // NEW: Bar index when OB was created
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// VARIABLES
+// ═══════════════════════════════════════════════════════════════════════════════
+
+var array<OB> bull_obs = array.new<OB>()
+var array<OB> bear_obs = array.new<OB>()
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// SWING DETECTION - CONFIRMED PIVOTS ONLY
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// These pivots are already confirmed - they look swing_length bars left and right
+// The pivot value returned is from swing_length bars ago
+swing_high = ta.pivothigh(high, swing_length, swing_length)
+swing_low = ta.pivotlow(low, swing_length, swing_length)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// HELPER FUNCTIONS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// Check if OB is mitigated - only check on confirmed bars to prevent premature removal
+is_mitigated(ob) =>
+    result = false
+    if barstate.isconfirmed
+        result := ob.bullish ? close < ob.bot : close > ob.top
+    result
+
+// Remove mitigated OBs
+clean_obs(obs) =>
+    if array.size(obs) > 0
+        for i = array.size(obs) - 1 to 0
+            if i < array.size(obs)
+                ob = array.get(obs, i)
+                if is_mitigated(ob)
+                    box.delete(ob.b)
+                    if not na(ob.l)
+                        label.delete(ob.l)
+                    if not na(ob.info_label)
+                        label.delete(ob.info_label)
+                    array.remove(obs, i)
+
+// Limit array size
+limit_size(obs, max_size) =>
+    while array.size(obs) > max_size
+        old = array.shift(obs)
+        box.delete(old.b)
+        if not na(old.l)
+            label.delete(old.l)
+        if not na(old.info_label)
+            label.delete(old.info_label)
+
+// Update box extensions and info labels
+update_boxes(obs) =>
+    if array.size(obs) > 0
+        for i = 0 to array.size(obs) - 1
+            ob = array.get(obs, i)
+            box.set_right(ob.b, bar_index + 20)
+            
+            // Update info label with current age
+            if show_info and not na(ob.info_label)
+                age = bar_index - ob.creation_time
+                info_text = ob.session + " Session\nAge: " + str.tostring(age) + " bars"
+                label.set_text(ob.info_label, info_text)
+                
+                // Update label position to stay in the middle of the visible box
+                mid_price = (ob.top + ob.bot) / 2
+                label.set_xy(ob.info_label, bar_index + 10, mid_price)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ORDER BLOCK DETECTION - ANTI-REPAINTING LOGIC
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// CRITICAL FIX: Only detect order blocks on confirmed bars
+// This prevents OBs from appearing and disappearing during real-time bar formation
+if barstate.isconfirmed
+    
+    // Find bullish OB (last bearish candle before bullish move)
+    // The swing_low detected now actually occurred swing_length bars ago
+    if not na(swing_low) and show_bullish
+        bool found = false
+        float ob_top = na
+        float ob_bot = na
+        int ob_bar = na
+        int ob_time_offset = na
+        
+        // The pivot is at bar_index[swing_length] in the past
+        // We search backwards from that point for the order block candle
+        for i = swing_length + 1 to swing_length + lookback
+            if not found
+                // Access historical confirmed data only
+                hist_close = close[i]
+                hist_open = open[i]
+                hist_high = high[i]
+                hist_low = low[i]
+                
+                // Check if this is a bearish candle
+                if hist_close < hist_open
+                    // Calculate displacement from the swing low
+                    disp = swing_low - hist_low
+                    rng = hist_high - hist_low
+                    
+                    // Validate the order block
+                    if disp > (rng * displacement_mult) and rng > 0
+                        ob_top := hist_high
+                        ob_bot := hist_low
+                        ob_bar := bar_index - i
+                        ob_time_offset := i
+                        found := true
+
+        // Create the order block if found
+        if found and not na(ob_top)
+            // Get session for this order block
+            ob_session = get_session(time[ob_time_offset])
+            
+            b = box.new(ob_bar, ob_top, bar_index + 20, ob_bot, 
+                 border_color=bull_border, 
+                 bgcolor=bull_color, 
+                 border_width=2,
+                 extend=extend.right)
+            
+            label l = na
+            if show_labels
+                l := label.new(ob_bar, ob_bot, "Buyy OB", 
+                     color=color.new(color.green, 20), 
+                     textcolor=color.white, 
+                     style=label.style_label_up, 
+                     size=size.small)
+            
+            // Create info label if enabled
+            label info_l = na
+            if show_info
+                age = bar_index - ob_bar
+                info_text = ob_session + " Session\nAge: " + str.tostring(age) + " bars"
+                mid_price = (ob_top + ob_bot) / 2
+                
+                // Use darker green for better contrast against the light green background
+                info_l := label.new(bar_index + 10, mid_price, info_text,
+                     color=color.new(color.green, 100),  // Fully transparent background
+                     textcolor=color.new(color.green, 0),  // Solid dark green text
+                     style=label.style_label_center,
+                     size=get_text_size())
+            
+            new_ob = OB.new(b, l, info_l, ob_top, ob_bot, ob_bar, true, ob_session, ob_bar)
+            array.push(bull_obs, new_ob)
+
+    // Find bearish OB (last bullish candle before bearish move)
+    if not na(swing_high) and show_bearish
+        bool found = false
+        float ob_top = na
+        float ob_bot = na
+        int ob_bar = na
+        int ob_time_offset = na
+        
+        // The pivot is at bar_index[swing_length] in the past
+        // We search backwards from that point for the order block candle
+        for i = swing_length + 1 to swing_length + lookback
+            if not found
+                // Access historical confirmed data only
+                hist_close = close[i]
+                hist_open = open[i]
+                hist_high = high[i]
+                hist_low = low[i]
+                
+                // Check if this is a bullish candle
+                if hist_close > hist_open
+                    // Calculate displacement from the swing high
+                    disp = hist_high - swing_high
+                    rng = hist_high - hist_low
+                    
+                    // Validate the order block
+                    if disp > (rng * displacement_mult) and rng > 0
+                        ob_top := hist_high
+                        ob_bot := hist_low
+                        ob_bar := bar_index - i
+                        ob_time_offset := i
+                        found := true
+
+        // Create the order block if found
+        if found and not na(ob_top)
+            // Get session for this order block
+            ob_session = get_session(time[ob_time_offset])
+            
+            b = box.new(ob_bar, ob_top, bar_index + 20, ob_bot, 
+                 border_color=bear_border, 
+                 bgcolor=bear_color, 
+                 border_width=2,
+                 extend=extend.right)
+            
+            label l = na
+            if show_labels
+                l := label.new(ob_bar, ob_top, "Sell OB", 
+                     color=color.new(color.red, 20), 
+                     textcolor=color.white, 
+                     style=label.style_label_down, 
+                     size=size.small)
+            
+            // Create info label if enabled
+            label info_l = na
+            if show_info
+                age = bar_index - ob_bar
+                info_text = ob_session + " Session\nAge: " + str.tostring(age) + " bars"
+                mid_price = (ob_top + ob_bot) / 2
+                
+                // Use darker red for better contrast against the light red background
+                info_l := label.new(bar_index + 10, mid_price, info_text,
+                     color=color.new(color.red, 100),  // Fully transparent background
+                     textcolor=color.new(color.red, 0),  // Solid dark red text
+                     style=label.style_label_center,
+                     size=get_text_size())
+            
+            new_ob = OB.new(b, l, info_l, ob_top, ob_bot, ob_bar, false, ob_session, ob_bar)
+            array.push(bear_obs, new_ob)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// MAINTENANCE
+// ═══════════════════════════════════════════════════════════════════════════════
+
+clean_obs(bull_obs)
+clean_obs(bear_obs)
+limit_size(bull_obs, max_obs)
+limit_size(bear_obs, max_obs)
+update_boxes(bull_obs)
+update_boxes(bear_obs)
+// === Dashboard with Telegram Link ===
+var table myTable = table.new(position.top_center, 1, 1, border_width=1, frame_color=color.black, bgcolor=color.white)
+
+// Add Telegram Message to Dashboard
+table.cell(myTable, 0, 0, "Join Telegram @kangcemehfx", bgcolor=color.blue, text_color=color.white, text_size=size.normal)
